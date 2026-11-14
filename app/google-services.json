@@ -1,0 +1,29 @@
+{
+  "project_info": {
+    "project_number": "128047040324",
+    "project_id": "projeto-icc-3da55",
+    "storage_bucket": "projeto-icc-3da55.firebasestorage.app"
+  },
+  "client": [
+    {
+      "client_info": {
+        "mobilesdk_app_id": "1:128047040324:android:a8a63a8b3f98f0116bb911",
+        "android_client_info": {
+          "package_name": "com.projetoicc.presencanfc"
+        }
+      },
+      "oauth_client": [],
+      "api_key": [
+        {
+          "current_key": "AIzaSyD4Jg21gJV_3qaO4yxthgFcCrfixD_-4QE"
+        }
+      ],
+      "services": {
+        "appinvite_service": {
+          "other_platform_oauth_client": []
+        }
+      }
+    }
+  ],
+  "configuration_version": "1"
+}
