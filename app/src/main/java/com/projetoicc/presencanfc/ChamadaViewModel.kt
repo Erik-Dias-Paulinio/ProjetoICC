@@ -85,7 +85,8 @@ class ChamadaViewModel(savedStateHandle: SavedStateHandle) : ViewModel() {
                 }.sortedBy { it.nome.lowercase() }
             }
 
-        abrirAula()
+        val aulaPedida = savedStateHandle.get<String>("aulaId")
+        if (aulaPedida != null) iniciarAula(aulaPedida) else abrirAula()
     }
 
     private fun aulasRef() = db.collection("turmas").document(turmaId).collection("aulas")

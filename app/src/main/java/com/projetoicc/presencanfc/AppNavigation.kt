@@ -1,14 +1,11 @@
 package com.projetoicc.presencanfc
 
-import androidx.compose.foundation.layout.*
-import androidx.compose.material3.*
 import androidx.compose.runtime.Composable
-import androidx.compose.ui.Alignment
-import androidx.compose.ui.Modifier
-import androidx.compose.ui.text.style.TextAlign
+import androidx.navigation.NavType
 import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
 import androidx.navigation.compose.rememberNavController
+import androidx.navigation.navArgument
 
 @Composable
 fun AppNavigation(onLogout: () -> Unit) {
@@ -24,34 +21,36 @@ fun AppNavigation(onLogout: () -> Unit) {
             )
         }
 
-        composable("aulas/{turmaId}") { entrada ->
-            val turmaId = entrada.arguments?.getString("turmaId") ?: ""
-            TelaProvisoria("Aulas da turma", turmaId) { navController.popBackStack() }
-        }
-
-        composable("chamada/{turmaId}") {
-            ChamadaScreen(onVoltar = { navController.popBackStack() })
-        }
-    }
-}
-
-// Telas temporárias, só para a navegação funcionar. Serão substituídas uma a uma.
-@OptIn(ExperimentalMaterial3Api::class)
-@Composable
-private fun TelaProvisoria(titulo: String, turmaId: String, onVoltar: () -> Unit) {
-    Scaffold(
-        topBar = {
-            TopAppBar(
-                title = { Text(titulo) },
-                navigationIcon = { TextButton(onClick = onVoltar) { Text("Voltar") } }
+        composable("aulas/{turmaId}") {
+            AulasScreen(
+                onVoltar = { navController.popBackStack() },
+                onAbrirAula = { turmaId, aulaId ->
+                    navController.navigate("presenca/$turmaId/$aulaId")
+                }
             )
         }
-    ) { padding ->
-        Box(
-            Modifier.fillMaxSize().padding(padding),
-            contentAlignment = Alignment.Center
+
+        composable("presenca/{turmaId}/{aulaId}") {
+            PresencaScreen(
+                onVoltar = { navController.popBackStack() },
+                onContinuarChamada = { turmaId, aulaId ->
+                    navController.navigate("chamada/$turmaId?aulaId=$aulaId")
+                }
+            )
+        }
+
+        // aulaId é opcional: sem ele a Chamada retoma a aula aberta ou cria uma nova
+        composable(
+            route = "chamada/{turmaId}?aulaId={aulaId}",
+            arguments = listOf(
+                navArgument("aulaId") {
+                    type = NavType.StringType
+                    nullable = true
+                    defaultValue = null
+                }
+            )
         ) {
-            Text("Em construção\nturmaId: $turmaId", textAlign = TextAlign.Center)
+            ChamadaScreen(onVoltar = { navController.popBackStack() })
         }
     }
 }
