@@ -4,15 +4,20 @@ import android.util.Log
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import com.google.firebase.auth.FirebaseAuth
 import com.google.firebase.firestore.FirebaseFirestore
 import com.google.firebase.firestore.FirebaseFirestoreException
+import kotlinx.coroutines.launch
 
 data class Turma(val id: String, val nome: String)
 
@@ -24,10 +29,16 @@ fun TurmasScreen(
     onLogout: () -> Unit
 ) {
     val uid = remember { FirebaseAuth.getInstance().currentUser?.uid }
+    val snackbar = remember { SnackbarHostState() }
+    val scope = rememberCoroutineScope()
 
     var turmas by remember { mutableStateOf<List<Turma>>(emptyList()) }
     var carregando by remember { mutableStateOf(true) }
     var erro by remember { mutableStateOf<String?>(null) }
+
+    var mostrarDialogo by remember { mutableStateOf(false) }
+    var nomeNovo by remember { mutableStateOf("") }
+    var erroNome by remember { mutableStateOf<String?>(null) }
 
     // Escuta as turmas em tempo real e para de escutar ao sair da tela
     DisposableEffect(uid) {
@@ -62,6 +73,37 @@ fun TurmasScreen(
         onDispose { registro.remove() }
     }
 
+    fun fecharDialogo() {
+        mostrarDialogo = false
+        nomeNovo = ""
+        erroNome = null
+    }
+
+    fun criarTurma() {
+        val nome = nomeNovo.trim()
+        when {
+            uid == null -> erroNome = "Sessão expirada. Entre novamente."
+            nome.isEmpty() -> erroNome = "Digite o nome da turma"
+            turmas.any { it.nome.equals(nome, ignoreCase = true) } ->
+                erroNome = "Você já tem uma turma com esse nome"
+            else -> {
+                FirebaseFirestore.getInstance().collection("turmas")
+                    .add(mapOf("nome" to nome, "professorIds" to listOf(uid)))
+                    .addOnFailureListener { e ->
+                        Log.e("Turmas", "Erro ao criar turma", e)
+                        val motivo = when ((e as? FirebaseFirestoreException)?.code) {
+                            FirebaseFirestoreException.Code.PERMISSION_DENIED -> "sem permissão"
+                            FirebaseFirestoreException.Code.UNAVAILABLE -> "sem conexão"
+                            else -> "erro inesperado"
+                        }
+                        scope.launch { snackbar.showSnackbar("Não foi possível criar a turma ($motivo)") }
+                    }
+                fecharDialogo()
+                scope.launch { snackbar.showSnackbar("Turma criada: $nome") }
+            }
+        }
+    }
+
     Scaffold(
         topBar = {
             TopAppBar(
@@ -73,6 +115,14 @@ fun TurmasScreen(
                     }) { Text("Sair") }
                 }
             )
+        },
+        snackbarHost = { SnackbarHost(snackbar) },
+        floatingActionButton = {
+            if (!carregando && erro == null) {
+                ExtendedFloatingActionButton(onClick = { mostrarDialogo = true }) {
+                    Text("Nova turma")
+                }
+            }
         }
     ) { padding ->
         Box(Modifier.fillMaxSize().padding(padding)) {
@@ -88,13 +138,14 @@ fun TurmasScreen(
                 )
 
                 turmas.isEmpty() -> Text(
-                    "Nenhuma turma encontrada para você.",
+                    "Nenhuma turma ainda.\nToque em Nova turma para criar a primeira.",
                     textAlign = TextAlign.Center,
                     modifier = Modifier.align(Alignment.Center).padding(24.dp)
                 )
 
                 else -> LazyColumn(
-                    contentPadding = PaddingValues(16.dp),
+                    // espaço extra embaixo para o botão não cobrir o último bloco
+                    contentPadding = PaddingValues(16.dp, 16.dp, 16.dp, 96.dp),
                     verticalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
                     items(turmas, key = { it.id }) { turma ->
@@ -107,6 +158,34 @@ fun TurmasScreen(
                 }
             }
         }
+    }
+
+    if (mostrarDialogo) {
+        AlertDialog(
+            onDismissRequest = { fecharDialogo() },
+            title = { Text("Nova turma") },
+            text = {
+                OutlinedTextField(
+                    value = nomeNovo,
+                    onValueChange = {
+                        if (it.length <= 60) nomeNovo = it
+                        erroNome = null
+                    },
+                    label = { Text("Nome da turma") },
+                    singleLine = true,
+                    isError = erroNome != null,
+                    supportingText = { erroNome?.let { Text(it) } },
+                    keyboardOptions = KeyboardOptions(
+                        capitalization = KeyboardCapitalization.Sentences,
+                        imeAction = ImeAction.Done
+                    ),
+                    keyboardActions = KeyboardActions(onDone = { criarTurma() }),
+                    modifier = Modifier.fillMaxWidth()
+                )
+            },
+            confirmButton = { TextButton(onClick = { criarTurma() }) { Text("Criar") } },
+            dismissButton = { TextButton(onClick = { fecharDialogo() }) { Text("Cancelar") } }
+        )
     }
 }
 
