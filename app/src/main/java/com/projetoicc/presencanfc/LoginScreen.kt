@@ -7,15 +7,20 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.withStyle
 import com.google.firebase.FirebaseNetworkException
 import com.google.firebase.auth.FirebaseAuth
 import com.google.firebase.auth.FirebaseAuthInvalidCredentialsException
 import com.google.firebase.auth.FirebaseAuthInvalidUserException
+
 
 @Composable
 fun LoginScreen(onLoginSuccess: () -> Unit) {
@@ -61,12 +66,17 @@ fun LoginScreen(onLoginSuccess: () -> Unit) {
             verticalArrangement = Arrangement.Center,
             horizontalAlignment = Alignment.CenterHorizontally
         ) {
+            val corTap = MaterialTheme.colorScheme.primary
+            val corIn = MaterialTheme.colorScheme.tertiary
             Text(
-                text = "Presença NFC",
-                style = MaterialTheme.typography.headlineMedium,
-                color = MaterialTheme.colorScheme.onBackground
+                text = buildAnnotatedString {
+                    withStyle(SpanStyle(color = corTap)) { append("Tap") }
+                    withStyle(SpanStyle(color = corIn)) { append("In") }
+                },
+                style = MaterialTheme.typography.displayMedium,
+                fontWeight = FontWeight.Bold
             )
-            Spacer(Modifier.height(32.dp))
+            Spacer(Modifier.height(40.dp))
 
             OutlinedTextField(
                 value = email,

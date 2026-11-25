@@ -6,6 +6,7 @@ import androidx.compose.runtime.setValue
 import androidx.lifecycle.SavedStateHandle
 import androidx.lifecycle.ViewModel
 import com.google.firebase.Timestamp
+import com.google.firebase.firestore.DocumentSnapshot
 import com.google.firebase.firestore.FieldValue
 import com.google.firebase.firestore.FirebaseFirestore
 import com.google.firebase.firestore.FirebaseFirestoreException
@@ -16,15 +17,17 @@ import com.google.firebase.firestore.Source
 private const val CADASTRO_TAMBEM_REGISTRA_PRESENCA = false
 
 enum class Modo { CONTABILIZAR, CADASTRAR }
-enum class FaseCadastro { FORMULARIO, AGUARDANDO_CRACHA }
+enum class FaseCadastro { AGUARDANDO_CRACHA, FORMULARIO }
 enum class TipoAviso { SUCESSO, ATENCAO, ERRO }
 
 data class AlunoUi(val id: String, val nome: String, val matricula: String, val uidCracha: String)
 data class PresencaUi(val alunoId: String, val horario: Long, val origem: String)
+data class CadastroRecente(val alunoId: String, val nome: String, val matricula: String)
 data class Aviso(
     val tipo: TipoAviso,
     val titulo: String,
     val detalhe: String = "",
+    val alunoIdDesfazer: String? = null,   // se preenchido, o aviso mostra o botão Desfazer
     val id: Long = System.nanoTime()
 )
 
@@ -49,9 +52,11 @@ class ChamadaViewModel(savedStateHandle: SavedStateHandle) : ViewModel() {
         private set
     var aviso by mutableStateOf<Aviso?>(null)
         private set
-    var fase by mutableStateOf(FaseCadastro.FORMULARIO)
+    var fase by mutableStateOf(FaseCadastro.AGUARDANDO_CRACHA)
         private set
-    var alunoDoCracha by mutableStateOf<AlunoUi?>(null)   // crachá já cadastrado em outra turma
+    var uidCapturado by mutableStateOf<String?>(null)
+        private set
+    var cadastrosRecentes by mutableStateOf<List<CadastroRecente>>(emptyList())
         private set
 
     var nomeForm by mutableStateOf("")
@@ -60,6 +65,7 @@ class ChamadaViewModel(savedStateHandle: SavedStateHandle) : ViewModel() {
     private val presentesIds = mutableSetOf<String>()
     private var ultimoUid = ""
     private var ultimaLeitura = 0L
+    private var verificando = false
     private var listenerAlunos: ListenerRegistration? = null
     private var listenerPresencas: ListenerRegistration? = null
 
@@ -85,6 +91,7 @@ class ChamadaViewModel(savedStateHandle: SavedStateHandle) : ViewModel() {
                 }.sortedBy { it.nome.lowercase() }
             }
 
+        // Se veio de "Continuar chamada", abre exatamente aquela aula
         val aulaPedida = savedStateHandle.get<String>("aulaId")
         if (aulaPedida != null) iniciarAula(aulaPedida) else abrirAula()
     }
@@ -133,8 +140,7 @@ class ChamadaViewModel(savedStateHandle: SavedStateHandle) : ViewModel() {
 
     fun trocarModo(novo: Modo) {
         modo = novo
-        fase = FaseCadastro.FORMULARIO
-        alunoDoCracha = null
+        cancelarFormulario()
         aviso = null
     }
 
@@ -145,6 +151,7 @@ class ChamadaViewModel(savedStateHandle: SavedStateHandle) : ViewModel() {
     // ---------- Leitura do crachá ----------
 
     fun aoLerCracha(uid: String) {
+        if (verificando) return
         val agora = System.currentTimeMillis()
         if (uid == ultimoUid && agora - ultimaLeitura < 1500) return   // ignora leitura repetida
         ultimoUid = uid
@@ -152,9 +159,11 @@ class ChamadaViewModel(savedStateHandle: SavedStateHandle) : ViewModel() {
 
         when (modo) {
             Modo.CONTABILIZAR -> contabilizar(uid)
-            Modo.CADASTRAR -> if (fase == FaseCadastro.AGUARDANDO_CRACHA) cadastrar(uid)
+            Modo.CADASTRAR -> if (fase == FaseCadastro.AGUARDANDO_CRACHA) processarCadastro(uid)
         }
     }
+
+    // ---------- Modo Contabilizar ----------
 
     private fun contabilizar(uid: String) {
         val aula = aulaId ?: return
@@ -174,7 +183,7 @@ class ChamadaViewModel(savedStateHandle: SavedStateHandle) : ViewModel() {
                         Aviso(
                             TipoAviso.ERRO,
                             doc.getString("nome") ?: "Aluno",
-                            "Não pertence a esta turma"
+                            "Não está nesta turma. Use o modo Cadastrar"
                         )
                     )
                 }
@@ -184,9 +193,9 @@ class ChamadaViewModel(savedStateHandle: SavedStateHandle) : ViewModel() {
             }
     }
 
-    private fun registrarPresenca(aluno: AlunoUi, aula: String) {
+    private fun registrarPresenca(aluno: AlunoUi, aula: String, comAviso: Boolean = true) {
         if (aluno.id in presentesIds) {
-            mostrar(Aviso(TipoAviso.ATENCAO, aluno.nome, "Já estava presente"))
+            if (comAviso) mostrar(Aviso(TipoAviso.ATENCAO, aluno.nome, "Já estava presente"))
             return
         }
         presentesIds.add(aluno.id)
@@ -196,49 +205,92 @@ class ChamadaViewModel(savedStateHandle: SavedStateHandle) : ViewModel() {
                 presentesIds.remove(aluno.id)
                 mostrar(Aviso(TipoAviso.ERRO, "Falha ao registrar ${aluno.nome}", mensagemErro(it)))
             }
-        mostrar(Aviso(TipoAviso.SUCESSO, aluno.nome, "Matrícula ${aluno.matricula}"))
+        if (comAviso) mostrar(Aviso(TipoAviso.SUCESSO, aluno.nome, "Matrícula ${aluno.matricula}"))
     }
 
-    // ---------- Cadastro ----------
+    // ---------- Modo Cadastrar ----------
+
+    private fun processarCadastro(uid: String) {
+        // Já está nesta turma (lista carregada na memória)
+        val naTurma = alunos.firstOrNull { it.uidCracha == uid }
+        if (naTurma != null) {
+            mostrar(Aviso(TipoAviso.ATENCAO, naTurma.nome, "Já está nesta turma"))
+            return
+        }
+
+        // Source.SERVER: sem internet não dá para saber se o crachá é novo, então falha
+        verificando = true
+        db.collection("alunos").whereEqualTo("uidCracha", uid).limit(1).get(Source.SERVER)
+            .addOnSuccessListener { snap ->
+                verificando = false
+                val existente = snap.documents.firstOrNull()
+                if (existente != null) {
+                    tratarAlunoExistente(existente)
+                } else {
+                    // Crachá novo: abre o formulário com o crachá já capturado
+                    uidCapturado = uid
+                    fase = FaseCadastro.FORMULARIO
+                }
+            }
+            .addOnFailureListener {
+                verificando = false
+                mostrar(Aviso(TipoAviso.ERRO, "Não foi possível verificar o crachá", mensagemErro(it)))
+            }
+    }
+
+    // Aluno que já existe no sistema: entra na turma direto, sem formulário
+    private fun tratarAlunoExistente(doc: DocumentSnapshot) {
+        val nome = doc.getString("nome") ?: "Aluno"
+        val turmas = (doc.get("turmaIds") as? List<*>).orEmpty()
+        if (turmas.contains(turmaId)) {
+            mostrar(Aviso(TipoAviso.ATENCAO, nome, "Já está nesta turma"))
+            return
+        }
+        db.collection("alunos").document(doc.id)
+            .update("turmaIds", FieldValue.arrayUnion(turmaId))
+            .addOnFailureListener {
+                mostrar(Aviso(TipoAviso.ERRO, "Falha ao adicionar $nome", mensagemErro(it)))
+            }
+        registrarCadastro(
+            AlunoUi(
+                id = doc.id,
+                nome = nome,
+                matricula = doc.getString("matricula") ?: "",
+                uidCracha = doc.getString("uidCracha") ?: ""
+            )
+        )
+    }
+
+    fun cancelarFormulario() {
+        uidCapturado = null
+        nomeForm = ""
+        matriculaForm = ""
+        fase = FaseCadastro.AGUARDANDO_CRACHA
+    }
 
     fun confirmarFormulario() {
+        val uid = uidCapturado ?: return
         if (nomeForm.isBlank() || matriculaForm.isBlank()) {
             mostrar(Aviso(TipoAviso.ERRO, "Preencha nome e matrícula"))
             return
         }
-        fase = FaseCadastro.AGUARDANDO_CRACHA
-    }
+        if (verificando) return
 
-    fun cancelarEspera() {
-        fase = FaseCadastro.FORMULARIO
-        alunoDoCracha = null
-    }
-
-    private fun cadastrar(uid: String) {
-        // Source.SERVER: sem internet não dá para garantir que o crachá é novo, então falha
+        // Confere de novo: outro professor pode ter cadastrado este crachá com o formulário aberto
+        verificando = true
         db.collection("alunos").whereEqualTo("uidCracha", uid).limit(1).get(Source.SERVER)
             .addOnSuccessListener { snap ->
-                val doc = snap.documents.firstOrNull()
-                if (doc == null) {
-                    criarAluno(uid)
-                    return@addOnSuccessListener
-                }
-                val existente = AlunoUi(
-                    id = doc.id,
-                    nome = doc.getString("nome") ?: "",
-                    matricula = doc.getString("matricula") ?: "",
-                    uidCracha = uid
-                )
-                val turmas = doc.get("turmaIds") as? List<*>
-                if (turmas?.contains(turmaId) == true) {
-                    mostrar(
-                        Aviso(TipoAviso.ATENCAO, "Crachá já cadastrado", "${existente.nome} já está nesta turma")
-                    )
+                verificando = false
+                val existente = snap.documents.firstOrNull()
+                if (existente != null) {
+                    cancelarFormulario()
+                    tratarAlunoExistente(existente)
                 } else {
-                    alunoDoCracha = existente
+                    criarAluno(uid)
                 }
             }
             .addOnFailureListener {
+                verificando = false
                 mostrar(Aviso(TipoAviso.ERRO, "Não foi possível verificar o crachá", mensagemErro(it)))
             }
     }
@@ -256,33 +308,58 @@ class ChamadaViewModel(savedStateHandle: SavedStateHandle) : ViewModel() {
         ).addOnFailureListener {
             mostrar(Aviso(TipoAviso.ERRO, "Falha ao cadastrar ${novo.nome}", mensagemErro(it)))
         }
+        cancelarFormulario()
+        registrarCadastro(novo)
+    }
 
-        mostrar(Aviso(TipoAviso.SUCESSO, "Cadastrado: ${novo.nome}", "Matrícula ${novo.matricula}"))
-        nomeForm = ""
-        matriculaForm = ""
-        fase = FaseCadastro.FORMULARIO
+    // Guarda na lista de recentes, avisa (com Desfazer) e, se configurado, já marca presença
+    private fun registrarCadastro(aluno: AlunoUi) {
+        cadastrosRecentes = (
+                listOf(CadastroRecente(aluno.id, aluno.nome, aluno.matricula)) +
+                        cadastrosRecentes.filter { it.alunoId != aluno.id }
+                ).take(8)
+
+        mostrar(
+            Aviso(
+                tipo = TipoAviso.SUCESSO,
+                titulo = "${aluno.nome} adicionado(a)",
+                detalhe = "Matrícula ${aluno.matricula}",
+                alunoIdDesfazer = aluno.id
+            )
+        )
 
         if (CADASTRO_TAMBEM_REGISTRA_PRESENCA) {
-            aulaId?.let { registrarPresenca(novo, it) }
+            aulaId?.let { registrarPresenca(aluno, it, comAviso = false) }
         }
     }
 
-    fun adicionarAlunoExistenteATurma() {
-        val aluno = alunoDoCracha ?: return
-        alunoDoCracha = null
-        db.collection("alunos").document(aluno.id)
-            .update("turmaIds", FieldValue.arrayUnion(turmaId))
-            .addOnFailureListener {
-                mostrar(Aviso(TipoAviso.ERRO, "Falha ao adicionar ${aluno.nome}", mensagemErro(it)))
-            }
-        mostrar(Aviso(TipoAviso.SUCESSO, "${aluno.nome} adicionado à turma", "Matrícula ${aluno.matricula}"))
-        nomeForm = ""
-        matriculaForm = ""
-        fase = FaseCadastro.FORMULARIO
-    }
+    // Tira o aluno desta turma; se não estiver em nenhuma outra, apaga o cadastro
+    fun desfazerCadastro(alunoId: String) {
+        val item = cadastrosRecentes.firstOrNull { it.alunoId == alunoId } ?: return
+        val alunoRef = db.collection("alunos").document(alunoId)
 
-    fun cancelarConflito() {
-        alunoDoCracha = null
+        db.runTransaction { tx ->
+            val snap = tx.get(alunoRef)
+            if (snap.exists()) {
+                val restantes = (snap.get("turmaIds") as? List<*>).orEmpty()
+                    .filter { it != turmaId }
+                if (restantes.isEmpty()) {
+                    tx.delete(alunoRef)
+                } else {
+                    tx.update(alunoRef, "turmaIds", FieldValue.arrayRemove(turmaId))
+                }
+            }
+            null
+        }.addOnSuccessListener {
+            // Se já tinha presença na chamada aberta, remove também
+            aulaId?.let {
+                aulasRef().document(it).collection("presencas").document(alunoId).delete()
+            }
+            cadastrosRecentes = cadastrosRecentes.filter { it.alunoId != alunoId }
+            mostrar(Aviso(TipoAviso.ATENCAO, "Cadastro desfeito", item.nome))
+        }.addOnFailureListener {
+            mostrar(Aviso(TipoAviso.ERRO, "Não foi possível desfazer", mensagemErro(it)))
+        }
     }
 
     // ---------- Encerrar ----------

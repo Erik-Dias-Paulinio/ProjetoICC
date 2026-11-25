@@ -19,7 +19,7 @@ import com.google.firebase.firestore.FirebaseFirestore
 import com.google.firebase.firestore.FirebaseFirestoreException
 import kotlinx.coroutines.launch
 
-data class Turma(val id: String, val nome: String)
+data class Turma(val id: String, val nome: String, val qtdProfessores: Int = 1)
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -36,9 +36,15 @@ fun TurmasScreen(
     var carregando by remember { mutableStateOf(true) }
     var erro by remember { mutableStateOf<String?>(null) }
 
+    // Nova turma
     var mostrarDialogo by remember { mutableStateOf(false) }
     var nomeNovo by remember { mutableStateOf("") }
     var erroNome by remember { mutableStateOf<String?>(null) }
+
+    // Exclusão
+    var turmaParaExcluir by remember { mutableStateOf<Turma?>(null) }
+    var confirmacao by remember { mutableStateOf("") }
+    var excluindo by remember { mutableStateOf(false) }
 
     // Escuta as turmas em tempo real e para de escutar ao sair da tela
     DisposableEffect(uid) {
@@ -66,7 +72,13 @@ fun TurmasScreen(
                 }
                 erro = null
                 turmas = snapshot?.documents.orEmpty()
-                    .map { doc -> Turma(doc.id, doc.getString("nome") ?: "Sem nome") }
+                    .map { doc ->
+                        Turma(
+                            id = doc.id,
+                            nome = doc.getString("nome") ?: "Sem nome",
+                            qtdProfessores = (doc.get("professorIds") as? List<*>)?.size ?: 1
+                        )
+                    }
                     .sortedBy { it.nome.lowercase() }
             }
 
@@ -101,6 +113,34 @@ fun TurmasScreen(
                 fecharDialogo()
                 scope.launch { snackbar.showSnackbar("Turma criada: $nome") }
             }
+        }
+    }
+
+    fun cancelarExclusao() {
+        turmaParaExcluir = null
+        confirmacao = ""
+    }
+
+    fun excluirTurma(turma: Turma) {
+        val meuUid = uid ?: return
+        scope.launch {
+            excluindo = true
+            val resultado = runCatching { ExclusaoTurma.excluirOuSair(turma.id, meuUid) }
+            excluindo = false
+            cancelarExclusao()
+            resultado
+                .onSuccess {
+                    snackbar.showSnackbar(
+                        when (it) {
+                            ResultadoExclusao.SAIU -> "Turma removida da sua lista: ${turma.nome}"
+                            ResultadoExclusao.TURMA_APAGADA -> "Turma excluída: ${turma.nome}"
+                        }
+                    )
+                }
+                .onFailure {
+                    Log.e("Turmas", "Erro ao excluir turma", it)
+                    snackbar.showSnackbar(ExclusaoTurma.textoDoErro(it))
+                }
         }
     }
 
@@ -144,7 +184,6 @@ fun TurmasScreen(
                 )
 
                 else -> LazyColumn(
-                    // espaço extra embaixo para o botão não cobrir o último bloco
                     contentPadding = PaddingValues(16.dp, 16.dp, 16.dp, 96.dp),
                     verticalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
@@ -152,7 +191,8 @@ fun TurmasScreen(
                         TurmaCard(
                             turma = turma,
                             onVerAulas = { onVerAulas(turma.id) },
-                            onChamada = { onChamada(turma.id) }
+                            onChamada = { onChamada(turma.id) },
+                            onExcluir = { turmaParaExcluir = turma }
                         )
                     }
                 }
@@ -187,13 +227,104 @@ fun TurmasScreen(
             dismissButton = { TextButton(onClick = { fecharDialogo() }) { Text("Cancelar") } }
         )
     }
+
+    turmaParaExcluir?.let { turma ->
+        val soVoce = turma.qtdProfessores <= 1
+        val nomeConfere = confirmacao.trim().equals(turma.nome.trim(), ignoreCase = true)
+        val podeConfirmar = !excluindo && (!soVoce || nomeConfere)
+        val outros = turma.qtdProfessores - 1
+
+        AlertDialog(
+            onDismissRequest = { if (!excluindo) cancelarExclusao() },
+            title = { Text(if (soVoce) "Excluir turma?" else "Excluir da sua lista?") },
+            text = {
+                Column {
+                    if (soVoce) {
+                        Text(
+                            "Você é o único professor da turma ${turma.nome}. Serão apagadas " +
+                                    "a turma, todas as aulas e todas as presenças, e também os " +
+                                    "alunos que não estiverem em nenhuma outra turma. " +
+                                    "Esta ação não pode ser desfeita."
+                        )
+                        Spacer(Modifier.height(12.dp))
+                        OutlinedTextField(
+                            value = confirmacao,
+                            onValueChange = { confirmacao = it },
+                            label = { Text("Digite o nome da turma para confirmar") },
+                            singleLine = true,
+                            enabled = !excluindo,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                    } else {
+                        Text(
+                            "A turma ${turma.nome} deixará de aparecer para você, mas continua " +
+                                    "existindo para " +
+                                    (if (outros == 1) "o outro professor" else "os outros $outros professores") +
+                                    ", com todas as aulas e presenças. Para voltar a vê-la, será " +
+                                    "preciso que alguém te adicione de novo."
+                        )
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(enabled = podeConfirmar, onClick = { excluirTurma(turma) }) {
+                    if (excluindo) {
+                        CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
+                    } else {
+                        Text(
+                            if (soVoce) "Excluir" else "Remover",
+                            color = MaterialTheme.colorScheme.error
+                        )
+                    }
+                }
+            },
+            dismissButton = {
+                TextButton(enabled = !excluindo, onClick = { cancelarExclusao() }) {
+                    Text("Cancelar")
+                }
+            }
+        )
+    }
 }
 
 @Composable
-private fun TurmaCard(turma: Turma, onVerAulas: () -> Unit, onChamada: () -> Unit) {
+private fun TurmaCard(
+    turma: Turma,
+    onVerAulas: () -> Unit,
+    onChamada: () -> Unit,
+    onExcluir: () -> Unit
+) {
+    var menuAberto by remember { mutableStateOf(false) }
+
     Card(modifier = Modifier.fillMaxWidth()) {
         Column(Modifier.padding(16.dp)) {
-            Text(turma.nome, style = MaterialTheme.typography.titleLarge)
+            Row(
+                Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    turma.nome,
+                    style = MaterialTheme.typography.titleLarge,
+                    modifier = Modifier.weight(1f)
+                )
+                Box {
+                    IconButton(onClick = { menuAberto = true }) {
+                        Text("⋮", style = MaterialTheme.typography.titleLarge)
+                    }
+                    DropdownMenu(expanded = menuAberto, onDismissRequest = { menuAberto = false }) {
+                        DropdownMenuItem(
+                            text = {
+                                Text("Excluir turma", color = MaterialTheme.colorScheme.error)
+                            },
+                            onClick = {
+                                menuAberto = false
+                                onExcluir()
+                            }
+                        )
+                    }
+                }
+            }
             Spacer(Modifier.height(12.dp))
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 OutlinedButton(onClick = onVerAulas, modifier = Modifier.weight(1f)) {

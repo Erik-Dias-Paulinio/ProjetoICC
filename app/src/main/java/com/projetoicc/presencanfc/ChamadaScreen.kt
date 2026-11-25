@@ -5,8 +5,10 @@ import android.provider.Settings
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -36,20 +38,18 @@ fun ChamadaScreen(onVoltar: () -> Unit, vm: ChamadaViewModel = viewModel()) {
     // O leitor só fica ligado quando o app está realmente esperando um crachá
     val lendo = !confirmarEncerrar && (
             (vm.modo == Modo.CONTABILIZAR && vm.aulaId != null) ||
-                    (vm.modo == Modo.CADASTRAR &&
-                            vm.fase == FaseCadastro.AGUARDANDO_CRACHA &&
-                            vm.alunoDoCracha == null)
+                    (vm.modo == Modo.CADASTRAR && vm.fase == FaseCadastro.AGUARDANDO_CRACHA)
             )
     val estadoNfc = rememberLeitorNfc(lendo) { uid -> vm.aoLerCracha(uid) }
 
-    // Vibra no sucesso e faz o aviso sumir sozinho
+    // Vibra no sucesso e faz o aviso sumir sozinho (mais devagar quando tem Desfazer)
     val aviso = vm.aviso
     LaunchedEffect(aviso?.id) {
         if (aviso != null) {
             if (aviso.tipo == TipoAviso.SUCESSO) {
                 haptic.performHapticFeedback(HapticFeedbackType.LongPress)
             }
-            delay(2500)
+            delay(if (aviso.alunoIdDesfazer != null) 7000L else 2500L)
             vm.limparAviso(aviso.id)
         }
     }
@@ -96,31 +96,19 @@ fun ChamadaScreen(onVoltar: () -> Unit, vm: ChamadaViewModel = viewModel()) {
                     if (vm.modo == Modo.CONTABILIZAR) {
                         ConteudoContabilizar(vm, estadoNfc) { confirmarEncerrar = true }
                     } else {
-                        ConteudoCadastrar(vm) {
-                            foco.clearFocus()
-                            vm.confirmarFormulario()
-                        }
+                        ConteudoCadastrar(
+                            vm = vm,
+                            estadoNfc = estadoNfc,
+                            onConfirmar = {
+                                foco.clearFocus()
+                                vm.confirmarFormulario()
+                            },
+                            onDesfazer = { vm.desfazerCadastro(it) }
+                        )
                     }
                 }
             }
         }
-    }
-
-    // Crachá que já pertence a um aluno de outra turma
-    vm.alunoDoCracha?.let { aluno ->
-        AlertDialog(
-            onDismissRequest = { vm.cancelarConflito() },
-            title = { Text("Crachá já cadastrado") },
-            text = {
-                Text("Este crachá é de ${aluno.nome} (matrícula ${aluno.matricula}). Adicionar à turma ${vm.nomeTurma}?")
-            },
-            confirmButton = {
-                TextButton(onClick = { vm.adicionarAlunoExistenteATurma() }) { Text("Adicionar") }
-            },
-            dismissButton = {
-                TextButton(onClick = { vm.cancelarConflito() }) { Text("Cancelar") }
-            }
-        )
     }
 
     if (confirmarEncerrar) {
@@ -177,7 +165,7 @@ private fun AvisoNfc(estado: EstadoNfc) {
 }
 
 @Composable
-private fun AreaAviso(aviso: Aviso?) {
+private fun AreaAviso(aviso: Aviso?, onDesfazer: (String) -> Unit) {
     Box(
         Modifier.fillMaxWidth().height(96.dp).padding(vertical = 8.dp),
         contentAlignment = Alignment.Center
@@ -188,22 +176,36 @@ private fun AreaAviso(aviso: Aviso?) {
                 TipoAviso.ATENCAO -> Color(0xFFF9A825) to Color.Black
                 TipoAviso.ERRO -> Color(0xFFC62828) to Color.White
             }
+            val comDesfazer = aviso.alunoIdDesfazer != null
             Card(
                 modifier = Modifier.fillMaxSize(),
                 colors = CardDefaults.cardColors(containerColor = fundo, contentColor = texto)
             ) {
-                Column(
+                Row(
                     Modifier.fillMaxSize().padding(horizontal = 12.dp),
-                    verticalArrangement = Arrangement.Center,
-                    horizontalAlignment = Alignment.CenterHorizontally
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Text(
-                        aviso.titulo,
-                        style = MaterialTheme.typography.titleLarge,
-                        textAlign = TextAlign.Center
-                    )
-                    if (aviso.detalhe.isNotBlank()) {
-                        Text(aviso.detalhe, style = MaterialTheme.typography.bodyMedium)
+                    Column(
+                        Modifier.weight(1f),
+                        verticalArrangement = Arrangement.Center,
+                        horizontalAlignment =
+                            if (comDesfazer) Alignment.Start else Alignment.CenterHorizontally
+                    ) {
+                        Text(
+                            aviso.titulo,
+                            style = if (comDesfazer) MaterialTheme.typography.titleMedium
+                            else MaterialTheme.typography.titleLarge,
+                            textAlign = if (comDesfazer) TextAlign.Start else TextAlign.Center
+                        )
+                        if (aviso.detalhe.isNotBlank()) {
+                            Text(aviso.detalhe, style = MaterialTheme.typography.bodyMedium)
+                        }
+                    }
+                    aviso.alunoIdDesfazer?.let { alunoId ->
+                        TextButton(
+                            onClick = { onDesfazer(alunoId) },
+                            colors = ButtonDefaults.textButtonColors(contentColor = texto)
+                        ) { Text("Desfazer") }
                     }
                 }
             }
@@ -235,7 +237,7 @@ private fun ColumnScope.ConteudoContabilizar(
         }
     }
 
-    AreaAviso(vm.aviso)
+    AreaAviso(vm.aviso) { }
 
     Text("Últimos registros", style = MaterialTheme.typography.titleMedium)
     LazyColumn(Modifier.weight(1f).fillMaxWidth()) {
@@ -259,56 +261,100 @@ private fun ColumnScope.ConteudoContabilizar(
 }
 
 @Composable
-private fun ColumnScope.ConteudoCadastrar(vm: ChamadaViewModel, onConfirmar: () -> Unit) {
+private fun ColumnScope.ConteudoCadastrar(
+    vm: ChamadaViewModel,
+    estadoNfc: EstadoNfc,
+    onConfirmar: () -> Unit,
+    onDesfazer: (String) -> Unit
+) {
     if (vm.fase == FaseCadastro.FORMULARIO) {
-        Text("Novo aluno", style = MaterialTheme.typography.titleMedium)
-        Spacer(Modifier.height(8.dp))
-        OutlinedTextField(
-            value = vm.nomeForm,
-            onValueChange = { vm.nomeForm = it },
-            label = { Text("Nome") },
-            singleLine = true,
-            keyboardOptions = KeyboardOptions(
-                capitalization = KeyboardCapitalization.Words,
-                imeAction = ImeAction.Next
-            ),
-            modifier = Modifier.fillMaxWidth()
-        )
-        Spacer(Modifier.height(8.dp))
-        OutlinedTextField(
-            value = vm.matriculaForm,
-            onValueChange = { vm.matriculaForm = it },
-            label = { Text("Matrícula") },
-            singleLine = true,
-            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
-            keyboardActions = KeyboardActions(onDone = { onConfirmar() }),
-            modifier = Modifier.fillMaxWidth()
-        )
-        Spacer(Modifier.height(12.dp))
-        Button(
-            onClick = onConfirmar,
-            modifier = Modifier.fillMaxWidth().height(52.dp)
-        ) { Text("Confirmar e aguardar crachá") }
+        Column(
+            Modifier.weight(1f).fillMaxWidth().verticalScroll(rememberScrollState())
+        ) {
+            Card(Modifier.fillMaxWidth()) {
+                Column(Modifier.fillMaxWidth().padding(16.dp)) {
+                    Text("Crachá novo capturado", style = MaterialTheme.typography.titleMedium)
+                    Text(vm.uidCapturado ?: "", style = MaterialTheme.typography.bodySmall)
+                    Spacer(Modifier.height(4.dp))
+                    Text("Preencha os dados do aluno", style = MaterialTheme.typography.bodyMedium)
+                }
+            }
+            Spacer(Modifier.height(12.dp))
+            OutlinedTextField(
+                value = vm.nomeForm,
+                onValueChange = { vm.nomeForm = it },
+                label = { Text("Nome") },
+                singleLine = true,
+                keyboardOptions = KeyboardOptions(
+                    capitalization = KeyboardCapitalization.Words,
+                    imeAction = ImeAction.Next
+                ),
+                modifier = Modifier.fillMaxWidth()
+            )
+            Spacer(Modifier.height(8.dp))
+            OutlinedTextField(
+                value = vm.matriculaForm,
+                onValueChange = { vm.matriculaForm = it },
+                label = { Text("Matrícula") },
+                singleLine = true,
+                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
+                keyboardActions = KeyboardActions(onDone = { onConfirmar() }),
+                modifier = Modifier.fillMaxWidth()
+            )
+            Spacer(Modifier.height(12.dp))
+            Button(
+                onClick = onConfirmar,
+                modifier = Modifier.fillMaxWidth().height(52.dp)
+            ) { Text("Cadastrar aluno") }
+            Spacer(Modifier.height(8.dp))
+            OutlinedButton(
+                onClick = { vm.cancelarFormulario() },
+                modifier = Modifier.fillMaxWidth()
+            ) { Text("Cancelar") }
+        }
+        AreaAviso(vm.aviso, onDesfazer)
     } else {
-        Card(Modifier.fillMaxWidth()) {
-            Column(
-                Modifier.fillMaxWidth().padding(20.dp),
-                horizontalAlignment = Alignment.CenterHorizontally
-            ) {
-                Text("Aproxime o crachá de", style = MaterialTheme.typography.bodyMedium)
-                Text(
-                    vm.nomeForm,
-                    style = MaterialTheme.typography.headlineSmall,
-                    textAlign = TextAlign.Center
-                )
-                Text("Matrícula ${vm.matriculaForm}", style = MaterialTheme.typography.bodyMedium)
+        Card(Modifier.fillMaxWidth().height(110.dp)) {
+            Box(Modifier.fillMaxSize().padding(12.dp), contentAlignment = Alignment.Center) {
+                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                    Text(
+                        if (estadoNfc == EstadoNfc.OK) "Aproxime o crachá do aluno"
+                        else "NFC indisponível",
+                        style = MaterialTheme.typography.titleMedium
+                    )
+                    Text(
+                        "Quem já está no sistema entra direto; crachá novo abre o formulário",
+                        style = MaterialTheme.typography.bodySmall,
+                        textAlign = TextAlign.Center
+                    )
+                }
             }
         }
-        Spacer(Modifier.height(12.dp))
-        OutlinedButton(onClick = { vm.cancelarEspera() }, modifier = Modifier.fillMaxWidth()) {
-            Text("Cancelar")
+
+        AreaAviso(vm.aviso, onDesfazer)
+
+        Text("Cadastros recentes", style = MaterialTheme.typography.titleMedium)
+        if (vm.cadastrosRecentes.isEmpty()) {
+            Text(
+                "Nenhum cadastro nesta sessão",
+                style = MaterialTheme.typography.bodySmall,
+                modifier = Modifier.padding(top = 8.dp)
+            )
+        }
+        LazyColumn(Modifier.weight(1f).fillMaxWidth()) {
+            items(vm.cadastrosRecentes.take(5), key = { it.alunoId }) { item ->
+                Row(
+                    Modifier.fillMaxWidth().padding(vertical = 2.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(Modifier.weight(1f)) {
+                        Text(item.nome)
+                        Text(item.matricula, style = MaterialTheme.typography.bodySmall)
+                    }
+                    TextButton(onClick = { onDesfazer(item.alunoId) }) { Text("Desfazer") }
+                }
+            }
         }
     }
-
-    AreaAviso(vm.aviso)
 }
